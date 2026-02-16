@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Stable MultiPose + Hands (No Mirror, max 4)</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #000;
+        overflow: hidden;
+        font-family: Arial, Helvetica, sans-serif;
+      }
+
+      #wrap {
+        position: relative;
+        width: 100vw;
+        height: 100vh;
+        display: grid;
+        place-items: center;
+      }
+
+      #webcam {
+        position: absolute;
+        left: -99999px;
+        top: -99999px;
+        width: 1px;
+        height: 1px;
+      }
+
+      #canvas {
+        width: min(100vw, calc(100vh * (16 / 9)));
+        height: min(100vh, calc(100vw * (9 / 16)));
+        background: #000;
+      }
+
+      @keyframes spin {
+        0% {
+          transform: rotate(0deg);
+        }
+        100% {
+          transform: rotate(360deg);
+        }
+      }
+
+      #loading {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-direction: column;
+        background: rgba(0, 0, 0, 0.65);
+        z-index: 9999;
+      }
+
+      .spinner {
+        width: 56px;
+        height: 56px;
+        border: 6px solid rgba(255, 255, 255, 0.25);
+        border-top: 6px solid rgba(52, 152, 219, 1);
+        border-radius: 50%;
+        animation: spin 1s linear infinite;
+      }
+
+      #loadingText {
+        color: white;
+        margin-top: 14px;
+        font-size: 18px;
+        font-weight: 700;
+      }
+
+      #hud {
+        position: fixed;
+        left: 12px;
+        top: 12px;
+        color: #fff;
+        font-size: 14px;
+        line-height: 1.35;
+        z-index: 10;
+        background: rgba(0, 0, 0, 0.35);
+        padding: 10px 12px;
+        border-radius: 10px;
+        backdrop-filter: blur(6px);
+      }
+      #hud b {
+        font-size: 16px;
+      }
+    </style>
+  </head>
+
+  <body>
+    <div id="loading">
+      <div class="spinner"></div>
+      <div id="loadingText">Loading models, please wait...</div>
+    </div>
+
+    <div id="hud">
+      <b>Stable MultiPose + Hands</b><br />
+      maxPoses: <span id="maxPosesLabel">4</span><br />
+      poseFPS: <span id="poseFpsLabel">0</span><br />
+      handsFPS: <span id="handsFpsLabel">0</span><br />
+      renderFPS: <span id="renderFpsLabel">0</span><br />
+      tracked: <span id="peopleLabel">0</span>
+    </div>
+
+    <div id="wrap">
+      <video id="webcam" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <!-- TFJS -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+
+    <!-- MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+    <script>
+      const video = document.getElementById("webcam");
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d");
+
+      const loadingEl = document.getElementById("loading");
+      const maxPosesLabel = document.getElementById("maxPosesLabel");
+      const poseFpsLabel = document.getElementById("poseFpsLabel");
+      const handsFpsLabel = document.getElementById("handsFpsLabel");
+      const renderFpsLabel = document.getElementById("renderFpsLabel");
+      const peopleLabel = document.getElementById("peopleLabel");
+
+      // ===== 參數 =====
+      const MAX_POSES = 4;
+      const POSE_INFER_FPS = 15;
+      const HOLD_FRAMES = 6;
+      const SMOOTH_ALPHA = 0.65;
+      const SHOW_TH = 0.45;
+      const HIDE_TH = 0.3;
+      const MIN_POSE_SCORE = 0.25;
+      const MATCH_DIST_PX = 220;
+
+      // Hands（展示版）
+      const HANDS_INFER_FPS = 10;
+      const HAND_VIS_RADIUS = 3;
+      const HAND_ATTACH_DIST_PX = 140; // 手腕必須靠近 MoveNet 手腕才畫（避免臉上出手/亂飄）
+
+      maxPosesLabel.textContent = String(MAX_POSES);
+
+      const colorPalette = [
+        "rgb(255, 0, 0)",
+        "rgb(0, 255, 0)",
+        "rgb(0, 0, 255)",
+        "rgb(255, 255, 0)",
+        "rgb(255, 0, 255)",
+        "rgb(0, 255, 255)",
+        "rgb(255, 128, 0)",
+        "rgb(128, 0, 255)",
+      ];
+
+      const keypointPairs = [
+        [5, 6],
+        [5, 7],
+        [7, 9],
+        [6, 8],
+        [8, 10],
+        [5, 11],
+        [6, 12],
+        [11, 12],
+        [11, 13],
+        [13, 15],
+        [12, 14],
+        [14, 16],
+        [0, 1],
+        [0, 2],
+        [1, 3],
+        [2, 4],
+      ];
+
+      let detector = null;
+
+      // ===== MediaPipe Hands =====
+      let hands = null;
+      let handsResults = null;
+      let lastHandsInferTs = 0;
+      let handsBusy = false;
+
+      let handsFrames = 0;
+      let lastHandsFpsTs = performance.now();
+
+      // ===== Track =====
+      let tracks = [];
+      let nextTrackId = 1;
+
+      // FPS
+      let lastRenderTs = performance.now();
+      let renderFrames = 0;
+
+      let lastPoseInferTs = 0;
+      let poseFrames = 0;
+      let lastPoseFpsTs = performance.now();
+
+      function setLoading(show) {
+        loadingEl.style.display = show ? "flex" : "none";
+      }
+
+      async function setupCamera() {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("navigator.mediaDevices.getUserMedia not available");
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 30, max: 30 },
+          },
+        });
+
+        video.srcObject = stream;
+
+        await new Promise((resolve) => {
+          video.onloadedmetadata = () => resolve();
+        });
+
+        await video.play();
+
+        // 很重要：canvas 真實像素要跟 video 一樣
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+      }
+
+      function dist2(a, b) {
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        return dx * dx + dy * dy;
+      }
+
+      function computeCenterFromPose(pose) {
+        const kps = pose.keypoints || [];
+        const lh = kps[11];
+        const rh = kps[12];
+
+        if (lh && rh && (lh.score ?? 0) > 0.2 && (rh.score ?? 0) > 0.2) {
+          return { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 };
+        }
+
+        let sx = 0,
+          sy = 0,
+          c = 0;
+        for (const kp of kps) {
+          if ((kp.score ?? 0) > 0.3) {
+            sx += kp.x;
+            sy += kp.y;
+            c++;
+          }
+        }
+        if (c > 0) return { x: sx / c, y: sy / c };
+
+        return { x: canvas.width / 2, y: canvas.height / 2 };
+      }
+
+      function smoothKeypoints(prevKps, newKps, alpha) {
+        const out = [];
+        const n = Math.max(prevKps?.length || 0, newKps?.length || 0);
+        for (let i = 0; i < n; i++) {
+          const p = prevKps?.[i];
+          const q = newKps?.[i];
+
+          if (!p && q) {
+            out[i] = { x: q.x, y: q.y, score: q.score ?? 0 };
+            continue;
+          }
+          if (p && !q) {
+            out[i] = { x: p.x, y: p.y, score: p.score ?? 0 };
+            continue;
+          }
+          if (!p && !q) {
+            out[i] = { x: 0, y: 0, score: 0 };
+            continue;
+          }
+
+          out[i] = {
+            x: p.x * (1 - alpha) + q.x * alpha,
+            y: p.y * (1 - alpha) + q.y * alpha,
+            score: Math.max(p.score ?? 0, q.score ?? 0),
+          };
+        }
+        return out;
+      }
+
+      function updateVisibility(prevVisible, keypoints) {
+        const vis = prevVisible
+          ? [...prevVisible]
+          : new Array(keypoints.length).fill(false);
+
+        for (let i = 0; i < keypoints.length; i++) {
+          const s = keypoints[i]?.score ?? 0;
+          if (!vis[i]) {
+            if (s >= SHOW_TH) vis[i] = true;
+          } else {
+            if (s < HIDE_TH) vis[i] = false;
+          }
+        }
+        return vis;
+      }
+
+      function allocateColorForNewTrack() {
+        const used = new Set(tracks.map((t) => t.color));
+        for (const c of colorPalette) {
+          if (!used.has(c)) return c;
+        }
+        return colorPalette[tracks.length % colorPalette.length];
+      }
+
+      function poseCost(track, pose) {
+        const kps = pose.keypoints || [];
+        const tc = track.center;
+        const pc = computeCenterFromPose(pose);
+
+        // center
+        let cost = Math.hypot(tc.x - pc.x, tc.y - pc.y);
+
+        // add wrists if available
+        const lw = kps[9],
+          rw = kps[10];
+        const tlw = track.keypoints?.[9],
+          trw = track.keypoints?.[10];
+
+        if (lw && tlw && (lw.score ?? 0) > 0.3 && (tlw.score ?? 0) > 0.3) {
+          cost += 0.6 * Math.hypot(tlw.x - lw.x, tlw.y - lw.y);
+        }
+        if (rw && trw && (rw.score ?? 0) > 0.3 && (trw.score ?? 0) > 0.3) {
+          cost += 0.6 * Math.hypot(trw.x - rw.x, trw.y - rw.y);
+        }
+
+        return cost;
+      }
+
+      function matchAndUpdateTracks(newPoses) {
+        // 1) 先把 miss++
+        for (const t of tracks) t.miss++;
+
+        // 2) 建立所有候選配對 (track i, pose j)
+        const pairs = [];
+        const gate = MATCH_DIST_PX; // gating 門檻
+        for (let i = 0; i < tracks.length; i++) {
+          for (let j = 0; j < newPoses.length; j++) {
+            const pc = computeCenterFromPose(newPoses[j]);
+            const d = Math.hypot(
+              tracks[i].center.x - pc.x,
+              tracks[i].center.y - pc.y,
+            );
+            if (d <= gate) {
+              pairs.push({ i, j, cost: poseCost(tracks[i], newPoses[j]) });
+            }
+          }
+        }
+
+        // 3) 全局排序：成本小的先配
+        pairs.sort((a, b) => a.cost - b.cost);
+
+        const usedTrack = new Set();
+        const usedPose = new Set();
+
+        // 4) 一次性做最佳配對
+        for (const p of pairs) {
+          if (usedTrack.has(p.i) || usedPose.has(p.j)) continue;
+
+          const t = tracks[p.i];
+          const pose = newPoses[p.j];
+
+          usedTrack.add(p.i);
+          usedPose.add(p.j);
+
+          const center = computeCenterFromPose(pose);
+          const newKps = pose.keypoints || [];
+
+          t.keypoints = smoothKeypoints(t.keypoints, newKps, SMOOTH_ALPHA);
+          t.center = {
+            x: t.center.x * (1 - SMOOTH_ALPHA) + center.x * SMOOTH_ALPHA,
+            y: t.center.y * (1 - SMOOTH_ALPHA) + center.y * SMOOTH_ALPHA,
+          };
+          t.visible = updateVisibility(t.visible, t.keypoints);
+          t.miss = 0;
+        }
+
+        // 5) 對於沒配到的 poses，才考慮新建（且要更嚴格避免疊色）
+        for (let j = 0; j < newPoses.length; j++) {
+          if (usedPose.has(j)) continue;
+
+          const pose = newPoses[j];
+          const center = computeCenterFromPose(pose);
+
+          // ⭐ 更嚴格的「太靠近現有 track」禁止新建（避免疊兩色）
+          const closeD2 = (MATCH_DIST_PX * 0.85) ** 2; // 原本 0.65 改成 0.85 更保守
+          let tooClose = false;
+          for (const t of tracks) {
+            if (dist2(t.center, center) < closeD2) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+
+          if (tracks.length < MAX_POSES) {
+            const color = allocateColorForNewTrack();
+            const kps = pose.keypoints || [];
+            tracks.push({
+              id: nextTrackId++,
+              color,
+              miss: 0,
+              center,
+              keypoints: kps.map((kp) => ({
+                x: kp.x,
+                y: kp.y,
+                score: kp.score ?? 0,
+              })),
+              visible: updateVisibility(null, kps),
+            });
+          }
+        }
+
+        // 6) 淘汰 miss 太久的 track
+        tracks = tracks.filter((t) => t.miss <= HOLD_FRAMES);
+      }
+
+      function drawTrack(t) {
+        const keypoints = t.keypoints || [];
+        const vis = t.visible || [];
+        const color = t.color;
+
+        for (let i = 0; i < keypoints.length; i++) {
+          if (!vis[i]) continue;
+          const kp = keypoints[i];
+          ctx.beginPath();
+          ctx.arc(kp.x, kp.y, 4, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        for (const [a, b] of keypointPairs) {
+          if (!vis[a] || !vis[b]) continue;
+          const A = keypoints[a];
+          const B = keypoints[b];
+          if (!A || !B) continue;
+          ctx.beginPath();
+          ctx.moveTo(A.x, A.y);
+          ctx.lineTo(B.x, B.y);
+          ctx.stroke();
+        }
+      }
+
+      // ===== Hands overlay =====
+      const HAND_EDGES = [
+        [0, 1],
+        [1, 2],
+        [2, 3],
+        [3, 4],
+        [0, 5],
+        [5, 6],
+        [6, 7],
+        [7, 8],
+        [0, 9],
+        [9, 10],
+        [10, 11],
+        [11, 12],
+        [0, 13],
+        [13, 14],
+        [14, 15],
+        [15, 16],
+        [0, 17],
+        [17, 18],
+        [18, 19],
+        [19, 20],
+        [5, 9],
+        [9, 13],
+        [13, 17],
+      ];
+
+      function pickColorForHand(handWristXY) {
+        let color = "rgba(255,255,255,0.95)";
+        let bestD2 = Infinity;
+
+        for (const t of tracks) {
+          const kps = t.keypoints || [];
+          const lw = kps[9];
+          const rw = kps[10];
+          if (lw) {
+            const d2 =
+              (lw.x - handWristXY.x) ** 2 + (lw.y - handWristXY.y) ** 2;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              color = t.color;
+            }
+          }
+          if (rw) {
+            const d2 =
+              (rw.x - handWristXY.x) ** 2 + (rw.y - handWristXY.y) ** 2;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              color = t.color;
+            }
+          }
+        }
+
+        const ok = bestD2 <= HAND_ATTACH_DIST_PX * HAND_ATTACH_DIST_PX;
+        return { color, ok };
+      }
+
+      function drawHandsOverlay() {
+        if (!handsResults || !handsResults.multiHandLandmarks) return;
+
+        for (const lm of handsResults.multiHandLandmarks) {
+          // ⭐ 不鏡像版本：直接用 p.x
+          const pts = lm.map((p) => ({
+            x: (1 - p.x) * canvas.width,
+            y: p.y * canvas.height,
+          }));
+
+          const wrist = pts[0];
+          const { color, ok } = pickColorForHand(wrist);
+          if (!ok) continue;
+
+          ctx.fillStyle = color;
+          for (const p of pts) {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, HAND_VIS_RADIUS, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          for (const [a, b] of HAND_EDGES) {
+            const A = pts[a],
+              B = pts[b];
+            ctx.beginPath();
+            ctx.moveTo(A.x, A.y);
+            ctx.lineTo(B.x, B.y);
+            ctx.stroke();
+          }
+        }
+      }
+
+      function dedupePosesByCenter(poses, minDistPx = 90) {
+        const out = [];
+        const minD2 = minDistPx * minDistPx;
+
+        for (const p of poses) {
+          const c = computeCenterFromPose(p);
+          let keep = true;
+
+          for (let i = 0; i < out.length; i++) {
+            const oc = out[i]._center;
+            if (dist2(oc, c) < minD2) {
+              if ((p.score ?? 1) > (out[i].score ?? 1)) {
+                out[i] = p;
+                out[i]._center = c;
+              }
+              keep = false;
+              break;
+            }
+          }
+
+          if (keep) {
+            p._center = c;
+            out.push(p);
+          }
+        }
+        return out;
+      }
+
+      function renderFrame() {
+        const now = performance.now();
+
+        renderFrames++;
+        if (now - lastRenderTs >= 1000) {
+          renderFpsLabel.textContent = String(renderFrames);
+          renderFrames = 0;
+          lastRenderTs = now;
+        }
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        ctx.save();
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
+        ctx.restore();
+
+        peopleLabel.textContent = String(tracks.length);
+        for (const t of tracks) drawTrack(t);
+
+        if (
+          hands &&
+          !handsBusy &&
+          now - lastHandsInferTs >= 1000 / HANDS_INFER_FPS
+        ) {
+          lastHandsInferTs = now;
+          handsBusy = true;
+
+          hands
+            .send({ image: video })
+            .then(() => {
+              handsBusy = false;
+
+              handsFrames++;
+              const tnow = performance.now();
+              if (tnow - lastHandsFpsTs >= 1000) {
+                handsFpsLabel.textContent = String(handsFrames);
+                handsFrames = 0;
+                lastHandsFpsTs = tnow;
+              }
+            })
+            .catch((e) => {
+              handsBusy = false;
+              console.warn("Hands send error:", e);
+            });
+        }
+
+        drawHandsOverlay();
+        requestAnimationFrame(renderFrame);
+      }
+
+      async function poseLoop() {
+        const interval = 1000 / POSE_INFER_FPS;
+
+        while (true) {
+          const now = performance.now();
+          if (now - lastPoseInferTs >= interval) {
+            lastPoseInferTs = now;
+
+            try {
+              // ⭐ 不鏡像版本：MoveNet 也不要 flip
+              const poses = await detector.estimatePoses(video, {
+                flipHorizontal: false,
+              });
+
+              // ✅ 因為畫面是鏡像顯示，所以把身體 keypoints 也鏡像到畫面座標
+              for (const p of poses || []) {
+                if (!p.keypoints) continue;
+                for (const kp of p.keypoints) {
+                  kp.x = canvas.width - kp.x;
+                }
+              }
+
+              const filtered = (poses || [])
+                .filter((p) => (p.score ?? 1) >= MIN_POSE_SCORE)
+                .sort((a, b) => (b.score ?? 1) - (a.score ?? 1))
+                .slice(0, MAX_POSES);
+
+              const deduped = dedupePosesByCenter(filtered, 120);
+              matchAndUpdateTracks(deduped);
+
+              poseFrames++;
+              if (now - lastPoseFpsTs >= 1000) {
+                poseFpsLabel.textContent = String(poseFrames);
+                poseFrames = 0;
+                lastPoseFpsTs = now;
+              }
+            } catch (e) {
+              console.warn("Pose inference error:", e);
+            }
+          }
+
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      async function main() {
+        setLoading(true);
+
+        await tf.ready();
+        try {
+          await tf.setBackend("webgl");
+        } catch (e) {
+          console.warn("WebGL backend not available, fallback to cpu", e);
+          await tf.setBackend("cpu");
+        }
+        await tf.ready();
+        console.log("TF backend:", tf.getBackend());
+
+        await setupCamera();
+
+        detector = await poseDetection.createDetector(
+          poseDetection.SupportedModels.MoveNet,
+          {
+            modelType: poseDetection.movenet.modelType.MULTIPOSE_LIGHTNING,
+            enableSmoothing: true,
+            maxPoses: MAX_POSES,
+            minPoseScore: MIN_POSE_SCORE,
+          },
+        );
+
+        hands = new Hands({
+          locateFile: (file) =>
+            `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+        });
+
+        hands.setOptions({
+          maxNumHands: 8,
+          modelComplexity: 0,
+          minDetectionConfidence: 0.55,
+          minTrackingConfidence: 0.55,
+        });
+
+        hands.onResults((results) => {
+          handsResults = results;
+        });
+
+        setLoading(false);
+
+        requestAnimationFrame(renderFrame);
+        poseLoop();
+      }
+
+      main().catch((err) => {
+        console.error(err);
+        alert("初始化失敗：請打開 Console 查看錯誤訊息");
+        setLoading(false);
+      });
+    </script>
+  </body>
+</html>
